@@ -1,0 +1,110 @@
+name: Build DMG
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      VERSION: 0.1.${{ github.run_number }}
+      APP_DIR: build/North Visuals.app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          swift --version
+          uname -m
+
+      - name: Compile app
+        run: swift build -c release --arch arm64
+
+      - name: Assemble .app bundle
+        run: |
+          set -euo pipefail
+          BIN="$(swift build -c release --arch arm64 --show-bin-path)/NorthVisuals"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/bin"
+          cp "$BIN" "$APP_DIR/Contents/MacOS/NorthVisuals"
+          sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/${{ github.run_number }}/" packaging/Info.plist > "$APP_DIR/Contents/Info.plist"
+          plutil -lint "$APP_DIR/Contents/Info.plist"
+
+      - name: Cache FFmpeg
+        id: ffcache
+        uses: actions/cache@v4
+        with:
+          path: vendor/ffmpeg
+          key: ffmpeg-macos-arm64-v1
+
+      - name: Download FFmpeg (static, arm64)
+        if: steps.ffcache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/ffmpeg && cd vendor/ffmpeg
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 3 -o "$tool.zip" "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/$tool.zip"
+            unzip -o -q "$tool.zip" && rm "$tool.zip"
+          done
+          ls -la
+
+      - name: Bundle tools
+        run: |
+          set -euo pipefail
+          for tool in ffmpeg ffprobe; do
+            cp "vendor/ffmpeg/$tool" "$APP_DIR/Contents/Resources/bin/$tool"
+            chmod +x "$APP_DIR/Contents/Resources/bin/$tool"
+          done
+          file "$APP_DIR/Contents/Resources/bin/ffmpeg"
+          "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -version | head -1
+          "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -f lavfi -i "gradients=s=320x568:d=1:r=10" -c:v libx264 -pix_fmt yuv420p -y /tmp/nv-test.mp4
+          ls -la /tmp/nv-test.mp4
+          cp LICENSE-THIRD-PARTY.md "$APP_DIR/Contents/Resources/"
+
+      - name: Ad-hoc sign
+        run: |
+          set -euo pipefail
+          xattr -cr "$APP_DIR"
+          for f in "$APP_DIR"/Contents/Resources/bin/*; do codesign --force --sign - --timestamp=none "$f"; done
+          codesign --force --sign - --timestamp=none "$APP_DIR"
+          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+
+      - name: Smoke test launch
+        run: |
+          "$APP_DIR/Contents/MacOS/NorthVisuals" &
+          PID=$!
+          sleep 8
+          if kill -0 $PID 2>/dev/null; then echo "App is running"; kill $PID; else echo "App exited early"; wait $PID || true; exit 1; fi
+
+      - name: Create DMG
+        run: |
+          set -euo pipefail
+          mkdir -p dmg
+          cp -R "$APP_DIR" dmg/
+          ln -s /Applications dmg/Applications
+          cp packaging/HOW-TO-OPEN.txt "dmg/How to open.txt"
+          hdiutil create -volname "North Visuals" -srcfolder dmg -ov -format UDZO "NorthVisuals-$VERSION.dmg"
+          ls -la *.dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NorthVisuals-${{ env.VERSION }}
+          path: NorthVisuals-*.dmg
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "NorthVisuals-$VERSION.dmg" \
+            --title "North Visuals $VERSION" \
+            --notes "Download the DMG, drag North Visuals to Applications, then follow 'How to open.txt' the first time (macOS asks you to allow apps from outside the App Store once)."

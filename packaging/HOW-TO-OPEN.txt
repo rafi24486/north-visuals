@@ -1,0 +1,12 @@
+How to open North Visuals the first time
+=========================================
+
+1. Drag "North Visuals" onto the Applications folder in this window.
+2. Open Applications and double-click North Visuals.
+   macOS will say it can't check the app. Click "Done" (not "Move to Bin").
+3. Open System Settings > Privacy & Security.
+4. Scroll to the bottom. Next to "North Visuals was blocked", click "Open Anyway".
+5. Confirm with your password or Touch ID.
+
+You only need to do this once per new version.
+This happens because the app isn't signed with a paid Apple Developer ID yet.
