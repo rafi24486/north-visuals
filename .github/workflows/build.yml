@@ -118,6 +118,11 @@ jobs:
           ls -la /tmp/nv-sample.mp4
           "$APP_DIR/Contents/Resources/bin/ffprobe" -v error -show_entries format=duration:stream=width,height -of default=nw=1 /tmp/nv-sample.mp4
           "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -loglevel error -ss 2 -i /tmp/nv-sample.mp4 -frames:v 1 -y /tmp/nv-frame.png
+          # Prove the animation is real: the frame at 2 s must contain bright text and be brighter than the first frame.
+          stat() { "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -ss "$1" -i /tmp/nv-sample.mp4 -frames:v 1 -vf signalstats,metadata=print:key=lavfi.signalstats.$2 -f null - 2>&1 | grep -o "$2=[0-9.]*" | head -1 | cut -d= -f2; }
+          EARLY=$(stat 0.05 YAVG); LATE=$(stat 2 YAVG); PEAK=$(stat 2 YMAX)
+          echo "Brightness: start=$EARLY at2s=$LATE peak2s=$PEAK"
+          python3 -c "import sys; e,l,p=map(float,sys.argv[1:]); sys.exit(0 if (p>200 and l>e+0.5) else 1)" "$EARLY" "$LATE" "$PEAK" || { echo "Sample video looks blank or static"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         if: always()
