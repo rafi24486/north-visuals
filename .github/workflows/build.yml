@@ -15,9 +15,9 @@ concurrency:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
-      VERSION: 0.1.${{ github.run_number }}
+      VERSION: 0.2.${{ github.run_number }}
       APP_DIR: build/North Visuals.app
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,22 @@ jobs:
 
       - name: Compile app
         run: swift build -c release --arch arm64
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install rendering engine (Hyperframes + GSAP)
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "1"
+          PUPPETEER_SKIP_CHROMIUM_DOWNLOAD: "1"
+        run: |
+          set -euo pipefail
+          cd packaging/engine
+          npm install --omit=dev --no-audit --no-fund
+          ls node_modules/.bin | head -20
+          node node_modules/.bin/hyperframes --version || true
+          du -sh node_modules
 
       - name: Assemble .app bundle
         run: |
@@ -70,12 +86,21 @@ jobs:
           "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -f lavfi -i "gradients=s=320x568:d=1:r=10" -c:v libx264 -pix_fmt yuv420p -y /tmp/nv-test.mp4
           ls -la /tmp/nv-test.mp4
           cp LICENSE-THIRD-PARTY.md "$APP_DIR/Contents/Resources/"
+          mkdir -p "$APP_DIR/Contents/Resources/node" "$APP_DIR/Contents/Resources/engine"
+          cp "$(command -v node)" "$APP_DIR/Contents/Resources/node/node"
+          "$APP_DIR/Contents/Resources/node/node" --version
+          cp -R packaging/engine/node_modules "$APP_DIR/Contents/Resources/engine/"
+          cp packaging/engine/package.json "$APP_DIR/Contents/Resources/engine/"
+          du -sh "$APP_DIR"
 
       - name: Ad-hoc sign
         run: |
           set -euo pipefail
           xattr -cr "$APP_DIR"
-          for f in "$APP_DIR"/Contents/Resources/bin/*; do codesign --force --sign - --timestamp=none "$f"; done
+          # Sign every Mach-O binary inside the bundle (ffmpeg, node, native npm modules), then the app.
+          find "$APP_DIR/Contents/Resources" -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q "Mach-O"; then codesign --force --sign - --timestamp=none "$f"; fi
+          done
           codesign --force --sign - --timestamp=none "$APP_DIR"
           codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
@@ -85,6 +110,23 @@ jobs:
           PID=$!
           sleep 8
           if kill -0 $PID 2>/dev/null; then echo "App is running"; kill $PID; else echo "App exited early"; wait $PID || true; exit 1; fi
+
+      - name: Smoke test render (sample video through Hyperframes)
+        run: |
+          set -euo pipefail
+          "$APP_DIR/Contents/MacOS/NorthVisuals" --render-sample /tmp/nv-sample.mp4
+          ls -la /tmp/nv-sample.mp4
+          "$APP_DIR/Contents/Resources/bin/ffprobe" -v error -show_entries format=duration:stream=width,height -of default=nw=1 /tmp/nv-sample.mp4
+          "$APP_DIR/Contents/Resources/bin/ffmpeg" -hide_banner -loglevel error -ss 2 -i /tmp/nv-sample.mp4 -frames:v 1 -y /tmp/nv-frame.png
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test-output
+          path: |
+            /tmp/nv-sample.mp4
+            /tmp/nv-frame.png
+          if-no-files-found: ignore
 
       - name: Create DMG
         run: |

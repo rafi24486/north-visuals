@@ -1,0 +1,10 @@
+{
+  "name": "north-visuals-engine",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Rendering engine bundled inside North Visuals",
+  "dependencies": {
+    "hyperframes": "latest",
+    "gsap": "^3.13.0"
+  }
+}

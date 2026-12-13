@@ -73,6 +73,127 @@ enum GeminiClient {
     }
 }
 
+// MARK: - Gemini scene generation
+
+struct GenerationRequest {
+    var prompt: String
+    var script: String?
+    var voiceoverSeconds: Double?
+    var style: StyleProfile
+    var aspect: AspectRatio
+    var assets: [(handle: String, kind: String, detail: String)]
+}
+
+extension GeminiClient {
+    static let model = "gemini-flash-latest"
+
+    enum GenerationError: LocalizedError {
+        case http(Int, String)
+        case empty(String)
+        case badJSON(String)
+        var errorDescription: String? {
+            switch self {
+            case .http(429, _): return "Gemini's free limit was reached. Wait for the daily reset, or try again in a minute."
+            case .http(let code, let msg): return "Gemini returned an error (\(code)): \(msg)"
+            case .empty(let reason): return "Gemini returned no scene (\(reason)). Try rewording the prompt."
+            case .badJSON(let detail): return "Gemini's scene file couldn't be read: \(detail)"
+            }
+        }
+    }
+
+    static func systemInstruction(_ r: GenerationRequest) -> String {
+        let (w, h) = r.aspect.size
+        let palette = r.style.palette.map { String(format: "#%06X", $0) }.joined(separator: ", ")
+        return """
+        You are North Visuals, a senior motion designer. You design short motion graphics videos as a JSON scene file.
+        Output ONLY one JSON object with this exact shape:
+        {"title": string, "duration": number (seconds), "background": "#RRGGBB", "accent": "#RRGGBB", "textColor": "#RRGGBB",
+         "fontFamily": "sans" | "serif" | "condensed" | "rounded",
+         "layers": [ {"id": short-kebab-id, "kind": "text" | "caption" | "shape" | "asset",
+           "text": string (text/caption only), "asset": "@handle" (asset only),
+           "start": seconds, "duration": seconds,
+           "x": 0..1 centre across, "y": 0..1 centre down, "width": 0..1 of frame width, "height": 0..1 of frame height (shapes only),
+           "size": font size as a fraction of frame height (0.03 small to 0.14 huge), "weight": 400..900,
+           "color": "#RRGGBB", "shape": "rect" | "circle" | "line",
+           "animIn": "fadeUp" | "popIn" | "slideLeft" | "slideRight" | "scaleIn" | "spinIn" | "blurIn" | "wipe" | "typeOn" | "kinetic" | "none",
+           "animOut": "fade" | "slideUp" | "scaleOut" | "none",
+           "emphasis": "none" | "pulse" | "float" | "shake",
+           "track": integer, higher draws on top } ] }
+        Rules:
+        - Frame is \(w)x\(h) (\(r.aspect.rawValue)). Keep everything inside the safe area: x 0.08..0.92, y 0.08..0.92. Captions sit near y 0.82.
+        - Short punchy text: at most 6 words per text layer. Never overlap two text layers at the same place and time.
+        - Pacing: about \(r.style.cutsPerMinute) visual changes per minute. Change what is on screen at that rhythm.
+        - Style "\(r.style.name)" (\(r.style.tags)). Palette: \(palette). Typography: \(r.style.typography). Prefer motion: \(r.style.motion.joined(separator: ", ")).
+        - Use shapes (bars, circles, lines) as graphic accents behind or beside text, with lower track numbers.
+        - Use the user's assets by their @handle exactly. If the prompt says when an asset appears, use that time.
+        - Every layer must end by the video duration. Use 8 to 30 layers.
+        """
+    }
+
+    static func userMessage(_ r: GenerationRequest) -> String {
+        var parts = ["Brief: \(r.prompt)"]
+        if let seconds = r.voiceoverSeconds {
+            parts.append("Voiceover length: \(String(format: "%.1f", seconds)) seconds. The video duration must equal this.")
+        } else {
+            parts.append("No voiceover. Choose a duration between 8 and 30 seconds (15 if unsure).")
+        }
+        if let script = r.script, !script.isEmpty {
+            parts.append("Script (spread its key phrases across the timeline in order, as captions or titles):\n" + String(script.prefix(6000)))
+        }
+        if r.assets.isEmpty {
+            parts.append("No assets were provided.")
+        } else {
+            parts.append("Assets:\n" + r.assets.map { "- \($0.handle) (\($0.kind)) \($0.detail)" }.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    static func generateScenes(key: String, request r: GenerationRequest) async throws -> SceneDoc {
+        let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent")!
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 180
+        let body: [String: Any] = [
+            "systemInstruction": ["parts": [["text": systemInstruction(r)]]],
+            "contents": [["role": "user", "parts": [["text": userMessage(r)]]]],
+            "generationConfig": ["responseMimeType": "application/json", "temperature": 0.9]
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard code == 200 else {
+            let msg = (json?["error"] as? [String: Any])?["message"] as? String ?? String(decoding: data.prefix(300), as: UTF8.self)
+            throw GenerationError.http(code, msg)
+        }
+        guard let candidate = (json?["candidates"] as? [[String: Any]])?.first else {
+            let reason = (json?["promptFeedback"] as? [String: Any])?["blockReason"] as? String ?? "no candidates"
+            throw GenerationError.empty(reason)
+        }
+        let text = ((candidate["content"] as? [String: Any])?["parts"] as? [[String: Any]])?
+            .compactMap { $0["text"] as? String }.joined() ?? ""
+        guard !text.isEmpty else { throw GenerationError.empty(candidate["finishReason"] as? String ?? "empty") }
+        return try decodeScene(text)
+    }
+
+    /// Accepts plain JSON or JSON wrapped in a code fence.
+    static func decodeScene(_ text: String) throws -> SceneDoc {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = t.firstIndex(of: "{"), let last = t.lastIndex(of: "}") { t = String(t[first...last]) }
+        do {
+            let doc = try JSONDecoder().decode(SceneDoc.self, from: Data(t.utf8))
+            guard !doc.layers.isEmpty else { throw GenerationError.empty("no layers") }
+            return doc
+        } catch let e as GenerationError {
+            throw e
+        } catch {
+            throw GenerationError.badJSON(error.localizedDescription)
+        }
+    }
+}
+
 // MARK: - Usage (counted locally; Google does not report remaining free quota)
 
 @MainActor

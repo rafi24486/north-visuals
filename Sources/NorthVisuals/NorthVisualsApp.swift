@@ -4,6 +4,10 @@ import SwiftUI
 struct NorthVisualsApp: App {
     @StateObject private var state = AppState()
 
+    init() {
+        SmokeTest.runIfRequested()
+    }
+
     var body: some Scene {
         WindowGroup("North Visuals") {
             RootView()

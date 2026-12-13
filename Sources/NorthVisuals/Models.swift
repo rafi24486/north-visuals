@@ -142,6 +142,17 @@ final class AppState: ObservableObject {
     @Published var outputFolder: URL
     @Published var hasGeminiKey: Bool
 
+    // Generation (Phase 2)
+    @Published var doc: SceneDoc?
+    @Published var previewURL: URL?
+    @Published var steps: [PipelineStep: StepState] = [:]
+    @Published var isBusy = false
+    @Published var lastError: String?
+    @Published var selectedLayerID: String?
+    @Published var needsUpdate = false
+    @Published var exportMessage: String?
+    var projectID = UUID()
+
     let usage = UsageTracker()
 
     init() {
@@ -157,6 +168,13 @@ final class AppState: ObservableObject {
     }
 
     func newProject() {
+        doc = nil
+        previewURL = nil
+        steps = [:]
+        lastError = nil
+        selectedLayerID = nil
+        needsUpdate = false
+        projectID = UUID()
         prompt = ""
         scriptURL = nil
         voiceoverURL = nil
@@ -190,4 +208,32 @@ final class AppState: ObservableObject {
         }
         return handle
     }
+}
+
+enum PipelineStep: String, CaseIterable, Identifiable {
+    case plan, build, animate, export
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .plan: return "Plan scenes"
+        case .build: return "Build composition"
+        case .animate: return "Animate"
+        case .export: return "Export"
+        }
+    }
+    var tool: String {
+        switch self {
+        case .plan: return "Gemini"
+        case .build: return "North Visuals"
+        case .animate: return "Hyperframes"
+        case .export: return "FFmpeg"
+        }
+    }
+}
+
+enum StepState: Equatable {
+    case waiting
+    case running(Double?)
+    case done(String)
+    case failed
 }
